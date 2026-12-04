@@ -1,0 +1,226 @@
+name: Build Nailong Music iOS 1.0
+on:
+  push:
+    branches: [main, master]
+    tags: ['ios-v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      signing:
+        description: "unsigned: compile only; ad-hoc/development: registered devices"
+        required: true
+        type: choice
+        default: unsigned
+        options:
+          - unsigned
+          - ad-hoc
+          - development
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.nailong.music.ios' }}
+      BUILD_NUMBER: ${{ github.run_number }}
+      SIGN_MODE: ${{ inputs.signing || 'unsigned' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Locate checked-out Xcode project
+        id: project
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          os.chdir(workspace)
+          print("Workspace:", workspace)
+          print("Checked-out commit:", subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True).strip())
+          tracked = set(os.fsdecode(p) for p in subprocess.check_output(
+              ["git", "ls-files", "-z"]).split(b"\0") if p)
+          suffix = ("NailongMusic.xcodeproj", "project.pbxproj")
+          candidates = sorted(
+              p for p in tracked
+              if PurePosixPath(p).parts[-2:] == suffix and (workspace / p).is_file()
+          )
+          print("Tracked project.pbxproj candidates:", candidates)
+
+          def fail(message):
+              print("::error::" + message)
+              print("Root entries:", sorted(p.name for p in workspace.iterdir()))
+              print("Tracked Xcode entries:", sorted(
+                  p for p in tracked if ".xcodeproj/" in p)[:80])
+              raise SystemExit(66)
+
+          if not candidates:
+              fail("Missing NailongMusic.xcodeproj/project.pbxproj in this checkout. "
+                   "Extract the complete source and commit the Xcode project directory; "
+                   "uploading only the ZIP or Swift files is not enough.")
+          preferred = "/".join(suffix)
+          if preferred in candidates:
+              selected = preferred
+          elif len(candidates) == 1:
+              selected = candidates[0]
+          else:
+              fail("Multiple nested NailongMusic projects found. Keep one project "
+                   "or move the intended complete project to the repository root.")
+
+          relative_root = PurePosixPath(selected).parent.parent
+          root = (workspace / relative_root).resolve()
+          if not root.is_relative_to(workspace):
+              fail("Resolved project directory is outside the repository.")
+          required = [
+              "NailongMusic.xcodeproj/project.pbxproj",
+              "NailongMusic.xcodeproj/xcshareddata/xcschemes/NailongMusic.xcscheme",
+              "NailongMusic/NailongMusicApp.swift",
+              "NailongMusic/Info.plist",
+              "NailongMusic/Resources/PrivacyInfo.xcprivacy",
+              "NailongMusic/Resources/lx-user-api-ios.js",
+              "scripts/check-project.py",
+              "scripts/test-core.sh",
+              "scripts/test-lx-native.sh",
+              "scripts/install-signing.sh",
+              "scripts/build-ipa.sh",
+              "tests/CoreTests.swift",
+              "tests/LXBridgeTests.js",
+              "tests/LXNativeTests.swift",
+          ]
+          missing = [
+              path for path in required
+              if (relative_root / path).as_posix() not in tracked
+              or not (root / path).is_file()
+          ]
+          if missing:
+              print("Missing required inputs:", *missing, sep="\n  ")
+              fail("The selected project is incomplete. Commit the missing inputs "
+                   "listed above before building.")
+          if any(ch in str(root) for ch in "\r\n"):
+              fail("Unsupported newline in project path.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"root={root}\n")
+          print("Selected project root:", root)
+          print("Required project inputs found:", len(required))
+          PY
+      - name: Check project inputs
+        working-directory: ${{ steps.project.outputs.root }}
+        run: python3 scripts/check-project.py
+      - name: Select stable Xcode 27
+        working-directory: ${{ steps.project.outputs.root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE=$(python3 - <<'PY'
+          import pathlib, re
+          apps=[]
+          for p in pathlib.Path('/Applications').glob('Xcode_27*.app'):
+              m=re.fullmatch(r'Xcode_(27(?:\.\d+){0,2})\.app',p.name)
+              if m:
+                  apps.append((tuple(map(int,m.group(1).split('.'))),str(p)))
+          if apps:
+              print(max(apps)[1])
+          PY
+          )
+          if [[ -n "$XCODE" ]]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          xcodebuild -version
+          xcodebuild -version | grep -E '^Xcode 27([. ]|$)'
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodebuild -list -project NailongMusic.xcodeproj
+      - name: Run portable core tests
+        working-directory: ${{ steps.project.outputs.root }}
+        run: bash scripts/test-core.sh
+      - name: Run LX bridge protocol tests
+        working-directory: ${{ steps.project.outputs.root }}
+        run: node tests/LXBridgeTests.js
+      - name: Validate Xcode project and privacy metadata
+        working-directory: ${{ steps.project.outputs.root }}
+        run: plutil -lint NailongMusic.xcodeproj/project.pbxproj NailongMusic/Info.plist NailongMusic/Resources/PrivacyInfo.xcprivacy
+      - name: Run native LX JavaScriptCore smoke test
+        working-directory: ${{ steps.project.outputs.root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nailong-build-logs"
+          bash scripts/test-lx-native.sh 2>&1 | tee "$RUNNER_TEMP/nailong-build-logs/lx-native.log"
+      - name: Build iOS Simulator (native SDK typecheck)
+        working-directory: ${{ steps.project.outputs.root }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nailong-build-logs"
+          xcodebuild -quiet -project NailongMusic.xcodeproj -scheme NailongMusic \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/nailong-sim" CODE_SIGNING_ALLOWED=NO \
+            "PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID" build 2>&1 | tee "$RUNNER_TEMP/nailong-build-logs/simulator.log"
+      - name: Install signing assets (manual dispatch only)
+        working-directory: ${{ steps.project.outputs.root }}
+        if: github.event_name == 'workflow_dispatch' && inputs.signing != 'unsigned'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+        run: bash scripts/install-signing.sh
+      - name: Build and package IPA
+        working-directory: ${{ steps.project.outputs.root }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nailong-build-logs"
+          if [[ "$SIGN_MODE" == unsigned ]]; then
+            bash scripts/build-ipa.sh "$SIGN_MODE" 2>&1 | tee "$RUNNER_TEMP/nailong-build-logs/device-unsigned.log"
+          else
+            # Keep signing-related build output out of downloadable log artifacts.
+            bash scripts/build-ipa.sh "$SIGN_MODE"
+          fi
+      - name: Upload IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: NailongMusic-iOS-1.0-${{ env.SIGN_MODE }}-${{ github.run_number }}
+          path: ${{ steps.project.outputs.root }}/dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Summarize compiler diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$RUNNER_TEMP/nailong-build-logs"
+          shopt -s nullglob
+          {
+            echo "## Build diagnostics"
+            echo '```text'
+            for f in "$log_dir"/*.log; do
+              echo "=== $(basename "$f") ==="
+              grep -nEi '(^|[[:space:]])(fatal )?error:|\*\* (BUILD|ARCHIVE|EXPORT) FAILED \*\*' "$f" | head -n 100 || true
+            done
+            echo '```'
+            echo "If no diagnostics appear, open the first failed step for details."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NailongMusic-iOS-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nailong-build-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/nailong-signing.keychain-db" 2>/dev/null || true
+          if [[ -n "${PROFILE_UUID:-}" ]]; then
+            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          fi
+          rm -f "$RUNNER_TEMP/nailong-cert.p12" "$RUNNER_TEMP/nailong-profile.mobileprovision" "$RUNNER_TEMP/nailong-profile.plist"
