@@ -52,6 +52,8 @@ jobs:
           xcodebuild -version | grep -E '^Xcode 27([. ]|$)'
           xcrun --sdk iphoneos --show-sdk-version
           xcodebuild -list -project NailongMusic.xcodeproj
+      - name: Check project inputs
+        run: python3 scripts/check-project.py
       - name: Run portable core tests
         run: bash scripts/test-core.sh
       - name: Run LX bridge protocol tests
